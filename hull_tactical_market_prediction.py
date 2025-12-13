@@ -93,22 +93,35 @@ def load_testset() -> pl.DataFrame:
     )
 
 def create_example_dataset(df: pl.DataFrame) -> pl.DataFrame:
-    # ❌ 移除所有 shift, rolling, ewm 等涉及历史时间窗的操作
-    
-    # ✅ 改为计算当日不同指标之间的关系
-    # 例如：计算不同价格指标的差值、比例，或者波动率与价格的比值
-    
+    """
+    修改后：有状态版本。
+    现在可以大胆使用 shift (平移) 和 rolling (滚动) 操作，
+    因为我们将传入包含历史数据的完整 DataFrame。
+    """
     return df.with_columns([
-        # 例子：计算 P8 和 P10 的差值 (而不是和昨天的自己比)
-        (pl.col("P8") - pl.col("P10")).alias("P8_minus_P10"),
+        # --- A. 时序特征 (需要历史数据) ---
+        # 1. 动量 (Momentum): 今天的 P8 和 5天前的 P8 相比变化了多少
+        (pl.col("P8") - pl.col("P8").shift(5)).alias("P8_mom_5d"),
         
-        # 例子：用 P12 除以 V1 (价格/波动率)
-        (pl.col("P12") / (pl.col("V1") + 1e-6)).alias("Sharpe_Like_Feature"),
+        # 2. 趋势 (Trend): V1 (波动率) 的 10日移动平均
+        pl.col("V1").rolling_mean(10).alias("V1_ma_10"),
         
-        # 保持你之前的简单逻辑
-        (pl.col("I2") - pl.col("I1")).alias("U1") 
-    ]).fill_null(0) # 用0填充空值比直接删除更安全
-    # 注意：如果只做列间运算，通常不需要 drop_nulls，除非原始数据就有空值
+        # 3. 变化率 (Rate of Change): 今天 V1 相对于昨天的变化
+        (pl.col("V1") / (pl.col("V1").shift(1) + 1e-6)).alias("V1_change"),
+        
+        # --- B. 交互特征 (单行内部挖掘，之前的逻辑保留) ---
+        # 4. 价量关系: 价格(P8) / 波动率(V1)
+        (pl.col("P8") / (pl.col("V1") + 1e-6)).alias("P8_div_V1"),
+        
+        # 5. 宏观与利率差
+        (pl.col("E1") - pl.col("I1")).alias("E1_minus_I1"),
+        
+        # 6. 价格差 (P8 - P10)
+        (pl.col("P8") - pl.col("P10")).alias("P8_minus_P10")
+        
+    ])
+    # 注意：这里去掉了 fill_null(0) 或者 drop_nulls
+    # 因为我们只关心最后一行（今天），只要历史够长，最后一行就不会是 null
     
     
 def join_train_test_dataframes(train: pl.DataFrame, test: pl.DataFrame) -> pl.DataFrame:
@@ -203,26 +216,64 @@ model = lgb.LGBMRegressor(
 
 model.fit(X_train_pd, y_train_pd)
 
+# ==========================================
+# 🚀 状态化系统初始化
+# ==========================================
+
+# 1. 加载全量训练集
+train_full = load_trainset()
+
+# 2. 【关键修复】确定 HISTORY_BUFFER 应该存哪些列
+# 必须保证这些列在 API 传过来的 test 数据里也存在！
+# 我们读取 test.csv 的表头来做对比 (只读1行，速度很快)
+test_structure = pl.read_csv(DATA_PATH / "test.csv", n_rows=1)
+
+# 取交集：找出既在 Train 里，又在 Test 里的列
+common_cols = [c for c in train_full.columns if c in test_structure.columns]
+
+# 排除非特征列 (ID, Target)
+# test.csv 里可能有 'lagged_forward_returns'，我们需要排除它
+ignore_cols = ['date_id', 'target', 'lagged_forward_returns', 'market_forward_excess_returns']
+history_cols = [c for c in common_cols if c not in ignore_cols]
+
+# 3. 初始化 Buffer (只保留安全的列)
+HISTORY_BUFFER = train_full.select(history_cols).tail(100)
+
+print(f"History Buffer Initialized. Shape: {HISTORY_BUFFER.shape}")
+print(f"Buffer Columns: {HISTORY_BUFFER.columns}")
+
 # ## Prediction Function via Kaggle Server
 
 def predict(test: pl.DataFrame) -> float:
-    # 1. 对齐列名
-    test = test.rename({'lagged_forward_returns':'target'})
+    global HISTORY_BUFFER
     
-    # 2. 生成特征 (调用你已经修改过的 create_example_dataset)
-    df: pl.DataFrame = create_example_dataset(test)
+    # 1. 数据清洗：只保留特征列
+    # test.select 会选出我们需要的列
+    current_features = test.select(HISTORY_BUFFER.columns)
     
-    # 3. 选择特征列
-    X_test: pl.DataFrame = df.select(FEATURES)
+    # 2. 【关键修复】强制类型对齐
+    # 错误原因：HISTORY_BUFFER 是 Float64，但 API 传来的 test 可能是 Int64。
+    # 解决方法：在拼接前，将新数据强转为 Float64。
+    current_features = current_features.cast(pl.Float64)
     
-    # 4. 转为 Pandas (为了和训练时保持格式一致)
-    X_test_pd = X_test.to_pandas()
+    # 3. 拼接历史
+    # 现在两边的 Schema 完全一致了，concat 不会再报错
+    full_history = pl.concat([HISTORY_BUFFER, current_features], how="vertical")
     
-    # 5. 直接预测
-    # LightGBM 预测出来的是 numpy array
+    # 4. 特征计算
+    df_with_features = create_example_dataset(full_history)
+    
+    # 5. 取出今天的数据用于预测 (最后一行)
+    today_row = df_with_features.tail(1)
+    
+    # 6. 格式转换并预测
+    X_test_pd = today_row.select(FEATURES).to_pandas()
     raw_pred: float = model.predict(X_test_pd)[0]
     
-    # 6. 转换信号
+    # 7. 更新记忆
+    HISTORY_BUFFER = full_history.tail(100)
+    
+    # 8. 输出信号
     return convert_ret_to_signal(raw_pred, ret_signal_params)
 
 # ## Launch Server
@@ -233,7 +284,4 @@ if os.getenv('KAGGLE_IS_COMPETITION_RERUN'):
     inference_server.serve()
 else:
     inference_server.run_local_gateway(('/kaggle/input/hull-tactical-market-prediction/',))
-
-
-
 
