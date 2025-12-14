@@ -2,11 +2,11 @@
 
 ## TODO list
 
-- Ensembling with CatBoost
-
+Ensemble CatBoost with lightGBM
 
 
 ## Update Notes
 
-- CURRENT: Feature Interactions
+- CURRENT: CatBoost Implementation
+- Feature Interactions
 - build stateful system/ History Buffer

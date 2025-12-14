@@ -11,6 +11,7 @@ import polars as pl
 import numpy as np
 import pandas as pd
 
+import catboost as cb
 import lightgbm as lgb
 
 import kaggle_evaluation.default_inference_server
@@ -206,20 +207,29 @@ y_test: pl.DataFrame = dataset.y_test
 
 # ## Fitting the Model 
 
-# 将 Polars DataFrame 转换为 Pandas DataFrame (LightGBM 对 Pandas 支持最成熟)
-# 虽然新版 LightGBM 支持 Polars，但为了稳妥建议转一下
+# 1. 转换数据格式 (保持不变，CatBoost 也支持 Pandas)
 X_train_pd = X_train.to_pandas()
 y_train_pd = y_train.to_pandas()
 
-model = lgb.LGBMRegressor(
-    n_estimators=100,     # 树的数量
-    learning_rate=0.05,   # 学习率
-    max_depth=5,          # 树深
-    random_state=42,
-    verbose=-1            # 静默模式
+# 2. 初始化 CatBoost Regressor
+# 注意参数的变化：
+# - iterations 对应 n_estimators
+# - learning_rate 对应 learning_rate
+# - depth 对应 max_depth
+# - loss_function: 我们做回归，用 RMSE
+model = cb.CatBoostRegressor(
+    iterations=1000,          # 树的数量 (可以比 LightGBM 多一点，因为它比较稳)
+    learning_rate=0.03,       # 学习率
+    depth=6,                  # 树深 (CatBoost 默认 6 就很强)
+    loss_function='RMSE',     # 损失函数
+    random_seed=42,
+    verbose=100,              # 每 100 次迭代打印一次日志
+    allow_writing_files=False # 禁止生成 catboost_info 文件夹，保持目录整洁
 )
 
+print("Starting CatBoost training...")
 model.fit(X_train_pd, y_train_pd)
+print("Training Finished!")
 
 # ==========================================
 # 🚀 状态化系统初始化
