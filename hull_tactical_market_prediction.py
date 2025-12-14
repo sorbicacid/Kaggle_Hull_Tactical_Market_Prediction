@@ -94,34 +94,39 @@ def load_testset() -> pl.DataFrame:
 
 def create_example_dataset(df: pl.DataFrame) -> pl.DataFrame:
     """
-    修改后：有状态版本。
-    现在可以大胆使用 shift (平移) 和 rolling (滚动) 操作，
-    因为我们将传入包含历史数据的完整 DataFrame。
+    Feature Engineering V2: 引入统计特征和多周期交互
     """
+    # 定义窗口大小
+    WIN_SHORT = 5   # 短期 (一周)
+    WIN_LONG = 20   # 长期 (一月)
+    
     return df.with_columns([
-        # --- A. 时序特征 (需要历史数据) ---
-        # 1. 动量 (Momentum): 今天的 P8 和 5天前的 P8 相比变化了多少
-        (pl.col("P8") - pl.col("P8").shift(5)).alias("P8_mom_5d"),
+        # --- A. 基础动量 (Momentum) - 更加细化 ---
+        # 1. 短期收益率 (5天)
+        (pl.col("P8") / pl.col("P8").shift(WIN_SHORT) - 1).alias("ret_5d"),
+        # 2. 长期收益率 (20天)
+        (pl.col("P8") / pl.col("P8").shift(WIN_LONG) - 1).alias("ret_20d"),
         
-        # 2. 趋势 (Trend): V1 (波动率) 的 10日移动平均
-        pl.col("V1").rolling_mean(10).alias("V1_ma_10"),
+        # --- B. 波动率特征 (Volatility) - 新增 ---
+        # 3. 20日价格波动率 (标准差)
+        pl.col("P8").rolling_std(WIN_LONG).alias("vol_20d"),
         
-        # 3. 变化率 (Rate of Change): 今天 V1 相对于昨天的变化
-        (pl.col("V1") / (pl.col("V1").shift(1) + 1e-6)).alias("V1_change"),
+        # --- C. 统计特征 (Statistical) - 核心改进 ---
+        # 4. Z-Score: 当前价格偏离均线多少个标准差？
+        # 公式: (Price - Mean) / Std
+        ((pl.col("P8") - pl.col("P8").rolling_mean(WIN_LONG)) / 
+         (pl.col("P8").rolling_std(WIN_LONG) + 1e-6)).alias("price_zscore_20d"),
+         
+        # --- D. 交互特征 (Interaction) ---
+        # 5. 量价互动: 价格变化率 * 成交量 (衡量推动力)
+        ((pl.col("P8") / pl.col("P8").shift(1) - 1) * pl.col("V1")).alias("volume_weighted_ret"),
         
-        # --- B. 交互特征 (单行内部挖掘，之前的逻辑保留) ---
-        # 4. 价量关系: 价格(P8) / 波动率(V1)
-        (pl.col("P8") / (pl.col("V1") + 1e-6)).alias("P8_div_V1"),
+        # 6. 宏观对冲: 收益率 - 无风险利率 (Excess Return Proxy)
+        (pl.col("E1") - pl.col("I1")).alias("equity_risk_premium"),
         
-        # 5. 宏观与利率差
-        (pl.col("E1") - pl.col("I1")).alias("E1_minus_I1"),
-        
-        # 6. 价格差 (P8 - P10)
+        # 7. 跨资产价差 (之前保留的)
         (pl.col("P8") - pl.col("P10")).alias("P8_minus_P10")
-        
     ])
-    # 注意：这里去掉了 fill_null(0) 或者 drop_nulls
-    # 因为我们只关心最后一行（今天），只要历史够长，最后一行就不会是 null
     
     
 def join_train_test_dataframes(train: pl.DataFrame, test: pl.DataFrame) -> pl.DataFrame:
