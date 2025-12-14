@@ -207,29 +207,35 @@ y_test: pl.DataFrame = dataset.y_test
 
 # ## Fitting the Model 
 
-# 1. 转换数据格式 (保持不变，CatBoost 也支持 Pandas)
+# 转换数据格式 (保持不变，CatBoost 也支持 Pandas)
 X_train_pd = X_train.to_pandas()
 y_train_pd = y_train.to_pandas()
 
-# 2. 初始化 CatBoost Regressor
-# 注意参数的变化：
-# - iterations 对应 n_estimators
-# - learning_rate 对应 learning_rate
-# - depth 对应 max_depth
-# - loss_function: 我们做回归，用 RMSE
-model = cb.CatBoostRegressor(
-    iterations=1000,          # 树的数量 (可以比 LightGBM 多一点，因为它比较稳)
-    learning_rate=0.03,       # 学习率
-    depth=6,                  # 树深 (CatBoost 默认 6 就很强)
-    loss_function='RMSE',     # 损失函数
-    random_seed=42,
-    verbose=100,              # 每 100 次迭代打印一次日志
-    allow_writing_files=False # 禁止生成 catboost_info 文件夹，保持目录整洁
+# --- 模型 1: LightGBM (激进派) ---
+print("Training LightGBM...")
+model_lgb = lgb.LGBMRegressor(
+    n_estimators=100,
+    learning_rate=0.05,
+    max_depth=5,
+    random_state=42,
+    verbose=-1
 )
+model_lgb.fit(X_train_pd, y_train_pd)
 
-print("Starting CatBoost training...")
-model.fit(X_train_pd, y_train_pd)
-print("Training Finished!")
+# --- 模型 2: CatBoost (稳健派) ---
+print("Training CatBoost...")
+model_cat = cb.CatBoostRegressor(
+    iterations=1000,
+    learning_rate=0.03,
+    depth=6,
+    loss_function='RMSE',
+    random_seed=42,
+    verbose=0,                # 设置为 0 不打印刷屏日志，保持清爽
+    allow_writing_files=False
+)
+model_cat.fit(X_train_pd, y_train_pd)
+
+print("✅ Both models trained successfully!")
 
 # ==========================================
 # 🚀 状态化系统初始化
@@ -262,33 +268,38 @@ print(f"Buffer Columns: {HISTORY_BUFFER.columns}")
 def predict(test: pl.DataFrame) -> float:
     global HISTORY_BUFFER
     
-    # 1. 数据清洗：只保留特征列
-    # test.select 会选出我们需要的列
-    current_features = test.select(HISTORY_BUFFER.columns)
+    # 1. 数据清洗与对齐
+    current_features = test.select(HISTORY_BUFFER.columns).cast(pl.Float64)
     
-    # 2. 【关键修复】强制类型对齐
-    # 错误原因：HISTORY_BUFFER 是 Float64，但 API 传来的 test 可能是 Int64。
-    # 解决方法：在拼接前，将新数据强转为 Float64。
-    current_features = current_features.cast(pl.Float64)
-    
-    # 3. 拼接历史
-    # 现在两边的 Schema 完全一致了，concat 不会再报错
+    # 2. 拼接历史
     full_history = pl.concat([HISTORY_BUFFER, current_features], how="vertical")
     
-    # 4. 特征计算
+    # 3. 特征计算
     df_with_features = create_example_dataset(full_history)
     
-    # 5. 取出今天的数据用于预测 (最后一行)
+    # 4. 取出今天的数据
     today_row = df_with_features.tail(1)
-    
-    # 6. 格式转换并预测
     X_test_pd = today_row.select(FEATURES).to_pandas()
-    raw_pred: float = model.predict(X_test_pd)[0]
     
-    # 7. 更新记忆
+    # ==========================================
+    # ⚖️ 核心融合逻辑 (Ensemble)
+    # ==========================================
+    
+    # 获取两个模型的原始预测值
+    pred_lgb = model_lgb.predict(X_test_pd)[0]
+    pred_cat = model_cat.predict(X_test_pd)[0]
+    
+    # 加权平均 (Weighted Average)
+    # 这里我们给 CatBoost 稍微高一点的权重 (0.6)，因为它在噪声数据上通常更稳
+    # 你可以调整这个比例，比如 0.5 vs 0.5
+    raw_pred = (0.4 * pred_lgb) + (0.6 * pred_cat)
+    
+    # ==========================================
+    
+    # 5. 更新记忆
     HISTORY_BUFFER = full_history.tail(100)
     
-    # 8. 输出信号
+    # 6. 输出信号
     return convert_ret_to_signal(raw_pred, ret_signal_params)
 
 # ## Launch Server
